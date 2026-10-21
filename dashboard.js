@@ -8,13 +8,14 @@
     const releaseMap = new Map();
     let embedProxyUrl = "http://localhost:5050/embed-meta";
     let apiRoot = embedProxyUrl ? embedProxyUrl.replace(/\/embed-meta.*$/, "") : null;
-    const apiHost = (() => {
+    const getApiHost = (root) => {
       try {
-        return apiRoot ? new URL(apiRoot).hostname : null;
+        return root ? new URL(root).hostname : null;
       } catch {
         return null;
       }
-    })();
+    };
+    let apiHost = getApiHost(apiRoot);
     let healthUrl = apiRoot ? `${apiRoot}/health` : null;
     let clearCredsUrl = apiRoot ? `${apiRoot}/clear-credentials` : null;
     let loadCredsUrl = apiRoot ? `${apiRoot}/load-credentials` : null;
@@ -28,6 +29,8 @@
     const missingTokenClose = document.getElementById("missing-token-close");
     const missingTokenContinue = document.getElementById("missing-token-continue");
     let serverDownShown = false;
+    let serverHealthFailures = 0;
+    let serverHealthCheckInFlight = false;
     let maxNoticeShown = false;
     let defaultTheme = "light";
     const populateLog = document.getElementById("populate-log");
@@ -49,6 +52,7 @@
     const normalizedProxy = proxyCandidate ? proxyCandidate.replace(/\/+$/, "") : "";
     embedProxyUrl = normalizedProxy || null;
     apiRoot = embedProxyUrl ? embedProxyUrl.replace(/\/embed-meta.*$/, "") : null;
+    apiHost = getApiHost(apiRoot);
     healthUrl = apiRoot ? `${apiRoot}/health` : null;
     clearCredsUrl = apiRoot ? `${apiRoot}/clear-credentials` : null;
     loadCredsUrl = apiRoot ? `${apiRoot}/load-credentials` : null;
@@ -139,6 +143,12 @@
         serverDownBackdrop.style.display = "flex";
       }
     }
+    function hideServerDownModal() {
+      serverDownShown = false;
+      if (serverDownBackdrop) {
+        serverDownBackdrop.style.display = "none";
+      }
+    }
     function showMaxResultsModal() {
       if (maxResultsBackdrop) {
         maxResultsBackdrop.style.display = "flex";
@@ -157,7 +167,8 @@
       populateLog.scrollTop = populateLog.scrollHeight;
     }
     async function checkServerAlive() {
-      if (!healthUrl || serverDownShown) return;
+      if (!healthUrl || serverHealthCheckInFlight) return;
+      serverHealthCheckInFlight = true;
       const online = typeof navigator === "undefined" ? true : navigator.onLine;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 4000);
@@ -167,20 +178,26 @@
           cache: "no-store",
           signal: controller.signal,
         });
-        clearTimeout(timer);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        serverHealthFailures = 0;
+        hideServerDownModal();
       } catch (err) {
-        clearTimeout(timer);
         if (!online) {
           // Ignore offline blips; try again on next interval.
           return;
         }
         const isLocalHost = apiHost && ["localhost", "127.0.0.1", location.hostname].includes(apiHost);
         if (!isLocalHost) {
-          // Only count failures for remote hosts if the response was non-OK.
+          // Avoid treating remote proxy or network failures as a local app shutdown.
           return;
         }
-        showServerDownModal();
+        serverHealthFailures += 1;
+        if (serverHealthFailures >= 3) {
+          showServerDownModal();
+        }
+      } finally {
+        clearTimeout(timer);
+        serverHealthCheckInFlight = false;
       }
     }
     async function persistViewedRemote(url, isRead) {
