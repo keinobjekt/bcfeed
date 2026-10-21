@@ -3,6 +3,10 @@ import sys
 import base64
 import json
 import quopri
+import random
+import threading
+import time
+from collections import deque
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from googleapiclient.discovery import build
@@ -28,6 +32,63 @@ from paths import CREDENTIALS_PATH, GMAIL_CREDENTIALS_FILE, TOKEN_PATH
 
 class GmailAuthError(Exception):
     """Raised when Gmail OAuth credentials are missing, expired, or revoked."""
+
+
+GMAIL_QUOTA_UNITS_PER_MINUTE = 6000
+GMAIL_QUOTA_WINDOW_SECONDS = 60
+GMAIL_MESSAGES_LIST_QUOTA_UNITS = 5
+GMAIL_MESSAGES_GET_QUOTA_UNITS = 20
+GMAIL_MESSAGES_GET_FULL_QUOTA_UNITS = 60
+
+
+class GmailQuotaLimiter:
+    """Enforce a rolling-window Gmail quota budget for this process."""
+
+    def __init__(self, quota_limit=GMAIL_QUOTA_UNITS_PER_MINUTE):
+        self.quota_limit = quota_limit
+        self._usage = deque()
+        self._condition = threading.Condition()
+
+    def acquire(self, quota_units, log=None):
+        if quota_units > self.quota_limit:
+            raise ValueError(
+                f"Gmail request requires {quota_units} quota units, exceeding "
+                f"the configured per-minute limit of {self.quota_limit}."
+            )
+
+        wait_reported = False
+        with self._condition:
+            while True:
+                now = time.monotonic()
+                window_start = now - GMAIL_QUOTA_WINDOW_SECONDS
+                while self._usage and self._usage[0][0] <= window_start:
+                    self._usage.popleft()
+
+                used_units = sum(units for _timestamp, units in self._usage)
+                if used_units + quota_units <= self.quota_limit:
+                    self._usage.append((now, quota_units))
+                    return
+
+                units_to_expire = used_units + quota_units - self.quota_limit
+                expiring_units = 0
+                for timestamp, units in self._usage:
+                    expiring_units += units
+                    if expiring_units >= units_to_expire:
+                        wait_seconds = max(
+                            0,
+                            timestamp + GMAIL_QUOTA_WINDOW_SECONDS - now,
+                        )
+                        break
+                if not wait_reported and log:
+                    log(
+                        "Gmail quota budget reached; waiting up to "
+                        f"{wait_seconds:.1f} seconds."
+                    )
+                    wait_reported = True
+                self._condition.wait(timeout=wait_seconds)
+
+
+GMAIL_QUOTA_LIMITER = GmailQuotaLimiter()
 
 
 def _clear_token() -> None:
@@ -241,15 +302,25 @@ def gmail_authenticate():
         raise GmailAuthError("Gmail access failed; please reauthorize.") from exc
 
 # ------------------------------------------------------------------------ 
-def search_messages(service, query):
+def search_messages(service, query, log=print):
     try:
-        result = service.users().messages().list(userId='me',q=query).execute()
+        result = _execute_with_rate_limit_retry(
+            service.users().messages().list(userId='me', q=query),
+            GMAIL_MESSAGES_LIST_QUOTA_UNITS,
+            log,
+        )
         messages = [ ]
         if 'messages' in result:
             messages.extend(result['messages'])
         while 'nextPageToken' in result:
             page_token = result['nextPageToken']
-            result = service.users().messages().list(userId='me',q=query, pageToken=page_token).execute()
+            result = _execute_with_rate_limit_retry(
+                service.users().messages().list(
+                    userId='me', q=query, pageToken=page_token
+                ),
+                GMAIL_MESSAGES_LIST_QUOTA_UNITS,
+                log,
+            )
             if 'messages' in result:
                 messages.extend(result['messages'])
         return messages
@@ -263,51 +334,172 @@ def search_messages(service, query):
             raise GmailAuthError("Gmail access revoked. Re-load the credentials in the settings and re-authorize.") from exc
         raise
 
+
+def _gmail_error_details(error):
+    status = getattr(getattr(error, "resp", None), "status", None)
+    reasons = set()
+    content = getattr(error, "content", None)
+    if content:
+        try:
+            payload = json.loads(content.decode("utf-8") if isinstance(content, bytes) else content)
+            details = payload.get("error", {})
+            for item in details.get("errors", []):
+                if item.get("reason"):
+                    reasons.add(item["reason"])
+            if details.get("status"):
+                reasons.add(details["status"])
+        except (AttributeError, TypeError, ValueError, UnicodeDecodeError):
+            pass
+    return status, reasons
+
+
+def _is_gmail_rate_limit(error):
+    status, reasons = _gmail_error_details(error)
+    return status == 429 or bool(
+        reasons.intersection({"rateLimitExceeded", "userRateLimitExceeded"})
+    )
+
+
+def _retry_delay(error, retry_number):
+    headers = getattr(getattr(error, "resp", None), "get", lambda *_: None)
+    retry_after = headers("retry-after") or headers("Retry-After")
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except (TypeError, ValueError):
+            pass
+    return min(2 ** (retry_number - 1), 32) + random.uniform(0, 1)
+
+
+def _execute_with_rate_limit_retry(request, quota_units, log):
+    for retry_number in range(1, 7):
+        try:
+            GMAIL_QUOTA_LIMITER.acquire(quota_units, log=log)
+            return request.execute()
+        except HttpError as exc:
+            if not _is_gmail_rate_limit(exc) or retry_number > 5:
+                raise
+            if log:
+                log(f"Gmail rate limit reached; retrying request ({retry_number}/5).")
+            time.sleep(_retry_delay(exc, retry_number))
+
+
 # ------------------------------------------------------------------------ 
 def get_messages(service, ids, format, batch_size, log=print):
-    idx = 0
     emails = {}
+    pending = list(enumerate(ids))
+    retry_counts = {}
+    quota_units_per_message = (
+        GMAIL_MESSAGES_GET_FULL_QUOTA_UNITS
+        if format in {"full", "raw", "html"}
+        else GMAIL_MESSAGES_GET_QUOTA_UNITS
+    )
+    max_batch_size = max(
+        1, GMAIL_QUOTA_LIMITER.quota_limit // quota_units_per_message
+    )
+    current_batch_size = max(1, min(batch_size, max_batch_size))
 
-    while idx < len(ids):
-        if log:
-            log(f'Downloading messages {idx} to {min(idx+batch_size, len(ids))}')
-        batch = service.new_batch_http_request()
-        for id in ids[idx:idx+batch_size]:
-            batch.add(service.users().messages().get(userId = 'me', id = id, format=format))
-        batch.execute()
-        response_keys = [key for key in batch._responses]
+    while pending:
+        retry_pending = []
+        retry_error = None
+        retry_number = 0
+        for offset in range(0, len(pending), current_batch_size):
+            chunk = pending[offset:offset + current_batch_size]
+            if log:
+                first_index = chunk[0][0]
+                log(f'Downloading messages {first_index} to {first_index + len(chunk)}')
+            batch = service.new_batch_http_request()
+            outcomes = {}
 
-        for key in response_keys:
-            email_data = json.loads(batch._responses[key][1])
-            if 'error' in email_data:
-                err_msg = email_data['error']['message']
-                if email_data['error']['code'] == 429:
-                    raise Exception(f"{err_msg} Try reducing batch size using argument --batch.")
-                elif email_data['error']['code'] == 401:
-                    _clear_token()
-                    raise GmailAuthError("Gmail access revoked; please reauthorize.")
-                else:
+            def callback(request_id, response, exception):
+                outcomes[request_id] = (response, exception)
+
+            for message_index, message_id in chunk:
+                batch.add(
+                    service.users().messages().get(
+                        userId="me", id=message_id, format=format
+                    ),
+                    callback=callback,
+                    request_id=str(message_index),
+                )
+
+            try:
+                GMAIL_QUOTA_LIMITER.acquire(
+                    len(chunk) * quota_units_per_message,
+                    log=log,
+                )
+                batch.execute()
+            except HttpError as exc:
+                if not _is_gmail_rate_limit(exc):
+                    raise
+                outcomes = {
+                    str(message_index): (None, exc)
+                    for message_index, _message_id in chunk
+                }
+
+            for message_index, message_id in chunk:
+                response, error = outcomes.get(str(message_index), (None, None))
+                if error is not None:
+                    status, _reasons = _gmail_error_details(error)
+                    if status == 401:
+                        _clear_token()
+                        raise GmailAuthError("Gmail access revoked; please reauthorize.")
+                    if not _is_gmail_rate_limit(error):
+                        raise error
+                    retry_counts[message_index] = retry_counts.get(message_index, 0) + 1
+                    if retry_counts[message_index] > 5:
+                        raise Exception(
+                            "Gmail rate limit persisted after 5 retries. "
+                            "Please wait and try populating a smaller date range."
+                        ) from error
+                    retry_number = max(retry_number, retry_counts[message_index])
+                    retry_pending.append((message_index, message_id))
+                    retry_error = error
+                    continue
+                if response is None:
+                    raise Exception(f"Gmail returned no response for message {message_id}")
+                if "error" in response:
+                    err_msg = response["error"].get("message", "Gmail request failed")
+                    if response["error"].get("code") == 401:
+                        _clear_token()
+                        raise GmailAuthError("Gmail access revoked; please reauthorize.")
                     raise Exception(err_msg)
-            email = get_html_from_message(email_data)
 
-            # Extract headers if available
-            headers = email_data.get("payload", {}).get("headers", [])
-            date_header = None
-            subject_header = None
-            for h in headers:
-                name = h.get("name", "").lower()
-                if name == "date":
-                    date_header = h.get("value")
-                if name == "subject":
-                    subject_header = h.get("value")
-            parsed_date = None
-            if date_header:
-                try:
-                    parsed_date = parsedate_to_datetime(date_header).strftime("%Y-%m-%d")
-                except Exception:
-                    parsed_date = date_header
+                email_data = response
+                email = get_html_from_message(email_data)
 
-            emails[str(idx)] = {"html": email, "date": parsed_date, "subject": subject_header}
-            idx += 1
+                headers = email_data.get("payload", {}).get("headers", [])
+                date_header = None
+                subject_header = None
+                for header in headers:
+                    name = header.get("name", "").lower()
+                    if name == "date":
+                        date_header = header.get("value")
+                    if name == "subject":
+                        subject_header = header.get("value")
+                parsed_date = None
+                if date_header:
+                    try:
+                        parsed_date = parsedate_to_datetime(date_header).strftime("%Y-%m-%d")
+                    except Exception:
+                        parsed_date = date_header
+
+                emails[str(message_index)] = {
+                    "html": email,
+                    "date": parsed_date,
+                    "subject": subject_header,
+                }
+
+        if retry_pending:
+            if log:
+                log(
+                    f"Gmail rate limit reached; retrying {len(retry_pending)} "
+                    f"message(s) after a short wait."
+                )
+            time.sleep(_retry_delay(retry_error, retry_number))
+            pending = retry_pending
+            current_batch_size = max(1, current_batch_size // 2)
+        else:
+            pending = []
 
     return emails

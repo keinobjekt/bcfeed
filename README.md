@@ -47,7 +47,9 @@ Sensitive Gmail OAuth material, Gmail tokens, and IMAP passwords managed by **bc
 
 Make sure to read the bit above about pre-loading releases.
 
-Typically it's pretty quick to populate the database from Gmail, a few hundred emails should take a few seconds. IMAP accounts can take a bit longer and be provider dependant, though ~100 emails should typically not take much longer than a minute. However, Bandcamp release notification emails only contain basic metadata (artist, title, label/page, Bandcamp URL). Fetching the Bandcamp player widget and release info requires scraping the Bandcamp page for each release, which is much slower (a few seconds per release). Naturally, you are also at the mercy of the Bandcamp servers at any given moment – it's not uncommon for them to slow to a crawl.
+Typically it's pretty quick to populate the database from Gmail, a hundred emails should take a few seconds. IMAP accounts can take a bit longer and be provider dependant, though ~100 emails should typically not take much longer than a minute. However, Bandcamp release notification emails only contain basic metadata (artist, title, label/page, Bandcamp URL). Fetching the Bandcamp player widget and release info requires scraping the Bandcamp page for each release, which is much slower (a few seconds per release). Naturally, you are also at the mercy of the Bandcamp servers at any given moment – it's not uncommon for them to slow to a crawl.
+
+To avoid hitting Gmail's rate limit, **bcfeed** throttles its API requests across a rolling 60-second window. If throttling persists, wait and try a smaller date range; already populated dates are cached and won't be downloaded again. 
 
 In general it's better to pre-load the releases, either using the "Preload" button on the left side or by starring them.
 

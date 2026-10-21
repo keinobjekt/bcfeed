@@ -77,7 +77,7 @@ class GmailProvider(EmailProvider):
         gmail_query = self._build_gmail_query(query)
 
         try:
-            messages = search_messages(self._service, gmail_query)
+            messages = search_messages(self._service, gmail_query, log=log)
             # Extract just the IDs and limit results
             ids = [m['id'] for m in messages]
             return ids[:max_results]
